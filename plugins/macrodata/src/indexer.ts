@@ -9,13 +9,13 @@
  * Uses Vectra for storage and embeddings.ts for vector generation.
  */
 
-import { LocalIndex } from "vectra";
 import { join } from "path";
 import { existsSync, mkdirSync } from "fs";
 import { getLogger } from "@logtape/logtape";
 import { embed, embedBatch, preloadModel as preloadEmbeddings } from "./embeddings.js";
 import { getIndexDir } from "./config.js";
-import { scanCorpus, projectEntityFile, type MemoryItem, type MemoryItemType } from "./corpus.js";
+import { AtomicLocalIndex } from "./recall/atomic-index.js";
+import { scanCorpus, projectEntityFile, projectJournalFile, type MemoryItem, type MemoryItemType } from "./corpus.js";
 
 export type { SourceSnapshot, SourceStatus, SourceKind, CorpusProjection } from "./corpus.js";
 
@@ -48,19 +48,36 @@ export interface SearchResult {
 }
 
 // Cached index instance with path tracking
-let index: LocalIndex | null = null;
+let index: AtomicLocalIndex | null = null;
 let indexPath: string | null = null;
 
+// Serialize writes within one process so concurrent MCP calls cannot
+// interleave inside one Vectra update.
+let writeChain: Promise<unknown> = Promise.resolve();
+
+function serialized<T>(fn: () => Promise<T>): Promise<T> {
+  const run = writeChain.then(fn, fn);
+  writeChain = run.catch(() => {});
+  return run;
+}
+
+function abandonUpdate(idx: AtomicLocalIndex, open: boolean): void {
+  if (open) idx.cancelUpdate();
+  index = null;
+  indexPath = null;
+}
+
 /**
- * Get or create the vector index
- * Re-creates if the configured path has changed
+ * Get or create the vector index.
+ * Reloads if the configured path changed or another process rewrote index.json.
  */
-async function getIndex(): Promise<LocalIndex> {
+async function getIndex(): Promise<AtomicLocalIndex> {
   const currentIndexDir = getIndexDir();
   const currentIndexPath = join(currentIndexDir, "vectors");
 
-  // Invalidate cache if path changed
-  if (index && indexPath !== currentIndexPath) {
+  // Invalidate cache if path changed or another process (daemon / sibling MCP
+  // server) updated index.json on disk.
+  if (index && (indexPath !== currentIndexPath || !index.isCurrent())) {
     index = null;
     indexPath = null;
   }
@@ -72,7 +89,7 @@ async function getIndex(): Promise<LocalIndex> {
     mkdirSync(currentIndexDir, { recursive: true });
   }
 
-  index = new LocalIndex(currentIndexPath);
+  index = new AtomicLocalIndex(currentIndexPath);
   indexPath = currentIndexPath;
 
   // Create if doesn't exist
@@ -84,13 +101,7 @@ async function getIndex(): Promise<LocalIndex> {
   return index;
 }
 
-/**
- * Add or update a single item in the index
- */
-export async function indexItem(item: MemoryItem): Promise<void> {
-  const idx = await getIndex();
-  const vector = await embed(item.content);
-
+function metadataOf(item: MemoryItem): Record<string, string | number | boolean> {
   const metadata: Record<string, string | number | boolean> = {
     type: item.type,
     content: item.content,
@@ -98,39 +109,65 @@ export async function indexItem(item: MemoryItem): Promise<void> {
   };
   if (item.section) metadata.section = item.section;
   if (item.timestamp) metadata.timestamp = item.timestamp;
+  return metadata;
+}
 
-  await idx.upsertItem({
-    id: item.id,
-    vector,
-    metadata,
+async function indexItemsUnserialized(items: MemoryItem[]): Promise<void> {
+  if (items.length === 0) return;
+
+  const vectors = await embedBatch(items.map((i) => i.content));
+  // Resolve after embedding so any external commit that landed while embedding
+  // is loaded before beginUpdate(), avoiding a stale overwrite.
+  const idx = await getIndex();
+
+  await idx.beginUpdate();
+  let open = true;
+  try {
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      await idx.upsertItem({
+        id: item.id,
+        vector: vectors[i],
+        metadata: metadataOf(item),
+      });
+    }
+    open = false;
+    await idx.endUpdate();
+  } catch (err) {
+    abandonUpdate(idx, open);
+    throw err;
+  }
+}
+
+/**
+ * Add or update a single item in the index
+ */
+export function indexItem(item: MemoryItem): Promise<void> {
+  return serialized(async () => {
+    const vector = await embed(item.content);
+    const idx = await getIndex();
+    await idx.beginUpdate();
+    let open = true;
+    try {
+      await idx.upsertItem({
+        id: item.id,
+        vector,
+        metadata: metadataOf(item),
+      });
+      open = false;
+      await idx.endUpdate();
+    } catch (err) {
+      abandonUpdate(idx, open);
+      throw err;
+    }
   });
 }
 
 /**
  * Add or update multiple items (batched for efficiency)
  */
-export async function indexItems(items: MemoryItem[]): Promise<void> {
-  if (items.length === 0) return;
-
-  const idx = await getIndex();
-  const vectors = await embedBatch(items.map((i) => i.content));
-
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    const metadata: Record<string, string | number | boolean> = {
-      type: item.type,
-      content: item.content,
-      source: item.source,
-    };
-    if (item.section) metadata.section = item.section;
-    if (item.timestamp) metadata.timestamp = item.timestamp;
-
-    await idx.upsertItem({
-      id: item.id,
-      vector: vectors[i],
-      metadata,
-    });
-  }
+export function indexItems(items: MemoryItem[]): Promise<void> {
+  return serialized(() => indexItemsUnserialized(items));
 }
 
 /**
@@ -245,21 +282,43 @@ export async function rebuildIndex(): Promise<{ itemCount: number }> {
 }
 
 /**
- * Index a single journal entry (for incremental updates)
+ * Index a single journal file incrementally.
+ *
+ * Uses the same canonical corpus projection as rebuildIndex() so incremental
+ * log_journal / save_conversation_summary writes get the exact same ids
+ * (`journal-<source>-<lineIndex>`) and source (`YYYY-MM-DD.jsonl`), avoiding
+ * duplicates when a rebuild runs later. Only entries missing from or changed
+ * in the index are embedded.
  */
-export async function indexJournalEntry(entry: {
-  timestamp: string;
-  topic: string;
-  content: string;
-}): Promise<void> {
-  const item: MemoryItem = {
-    id: `journal-${entry.timestamp}`,
-    type: "journal",
-    content: `[${entry.topic}] ${entry.content}`,
-    source: "journal",
-    timestamp: entry.timestamp,
-  };
-  await indexItem(item);
+export function indexJournalFile(filePath: string): Promise<void> {
+  return serialized(async () => {
+    const snap = projectJournalFile(filePath);
+    if (snap.status === "incomplete") {
+      logger.warn("journal source incomplete; indexed what was readable", {
+        source: snap.source,
+        error: snap.error,
+      });
+    }
+    if (snap.items.length === 0) return;
+
+    const idx = await getIndex();
+    const toIndex: MemoryItem[] = [];
+    for (const item of snap.items) {
+      const existing = await idx.getItem(item.id);
+      if (
+        !existing ||
+        existing.metadata.content !== item.content ||
+        existing.metadata.source !== item.source ||
+        (existing.metadata.timestamp ?? undefined) !== (item.timestamp || undefined)
+      ) {
+        toIndex.push(item);
+      }
+    }
+
+    if (toIndex.length === 0) return;
+    await indexItemsUnserialized(toIndex);
+    logger.info("indexed journal file", { file: snap.source, entries: toIndex.length });
+  });
 }
 
 /**

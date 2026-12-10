@@ -19,6 +19,7 @@ import {
   readFileSync,
   renameSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "fs";
@@ -316,6 +317,140 @@ describe("conversation index", () => {
         JSON.parse(readFileSync(join(dir, "conversations-state.json"), "utf-8")),
       ).not.toThrow();
     });
+  });
+
+  test("search output includes path and messageUuid that expandConversation accepts", async () => {
+    writeSession(projectDir, "sess-expand", 6);
+    await conversations.rebuildConversationIndex();
+
+    const results = await conversations.searchConversations("sess-expand", { limit: 3 });
+    expect(results.length).toBeGreaterThan(0);
+
+    const formatted = conversations.formatConversationSearchResults(results);
+    const first = results[0].exchange;
+    expect(formatted).toContain(`Session: ${first.sessionId}`);
+    expect(formatted).toContain(`Path: ${first.sessionPath}`);
+    expect(formatted).toContain(`Message: ${first.messageUuid}`);
+
+    // Omitting messageUuid drops the Message line cleanly.
+    const withoutUuid = conversations.formatConversationSearchResults([
+      { ...results[0], exchange: { ...first, messageUuid: "" } },
+    ]);
+    expect(withoutUuid).not.toContain("Message:");
+
+    // Both the printed Path and bare Session ID resolve to the transcript and expand.
+    const resolvedByPath = await conversations.resolveSessionPath(first.sessionPath);
+    const resolvedById = await conversations.resolveSessionPath(first.sessionId);
+    expect(resolvedByPath).toBe(first.sessionPath);
+    expect(resolvedById).toBe(first.sessionPath);
+
+    const expanded = await conversations.expandConversation(
+      resolvedById!,
+      first.messageUuid,
+      4,
+    );
+    expect(expanded.messages.length).toBeGreaterThan(0);
+    expect(expanded.messages.some((m) => m.content === first.userPrompt)).toBe(true);
+  });
+
+  test("resolveSessionPath handles unindexed sessions, external indexed files, and rejects traversal", async () => {
+    // Unindexed session on disk (index has not been created yet).
+    writeSession(projectDir, "unindexed-sess", 2);
+    expect(await conversations.resolveSessionPath("unindexed-sess")).toBe(
+      join(projectDir, "unindexed-sess.jsonl"),
+    );
+
+    // Session outside CLAUDE_CONFIG_DIR indexed explicitly via updateConversationIndex({ files }).
+    const externalDir = join(ctx.root, "elsewhere", "-tmp-ext");
+    mkdirSync(externalDir, { recursive: true });
+    writeSession(externalDir, "external-sess", 2);
+    const externalPath = join(externalDir, "external-sess.jsonl");
+    await conversations.updateConversationIndex({ files: [externalPath] });
+    expect(await conversations.resolveSessionPath("external-sess")).toBe(externalPath);
+
+    // Unknown IDs and traversal-like relative strings are refused.
+    expect(await conversations.resolveSessionPath("no-such-session")).toBeNull();
+    expect(await conversations.resolveSessionPath("../secrets")).toBeNull();
+    expect(await conversations.resolveSessionPath("foo/bar")).toBeNull();
+    expect(await conversations.resolveSessionPath("")).toBeNull();
+    expect(await conversations.resolveSessionPath(".")).toBeNull();
+    expect(await conversations.resolveSessionPath("..")).toBeNull();
+
+    // Valid single-dot filenames still resolve safely.
+    writeSession(projectDir, "sess.v2", 1);
+    expect(await conversations.resolveSessionPath("sess.v2")).toBe(
+      join(projectDir, "sess.v2.jsonl"),
+    );
+  });
+
+  test("resolveSessionPath survives corrupt index.json, broken symlinks, and .jsonl dirs", async () => {
+    writeSession(projectDir, "resilient-sess", 2);
+    // Corrupt the on-disk conversation index.
+    const convDir = join(getIndexDir(), "conversations");
+    mkdirSync(convDir, { recursive: true });
+    writeFileSync(join(convDir, "index.json"), "{truncated");
+    // Broken symlinks and a directory named *.jsonl in projectsDir.
+    symlinkSync(join(ctx.root, "missing.jsonl"), join(projectDir, "aaa-broken.jsonl"));
+    symlinkSync(join(ctx.root, "missing-dir"), join(ctx.root, "claude", "projects", "-aaa-broken"));
+    mkdirSync(join(projectDir, "dir-named.jsonl"), { recursive: true });
+
+    expect(await conversations.resolveSessionPath("resilient-sess")).toBe(
+      join(projectDir, "resilient-sess.jsonl"),
+    );
+  });
+
+  test("formatConversationSearchResults does not split surrogate pairs at the 200-char cap", () => {
+    const prompt = "a".repeat(199) + "🔥" + "tail";
+    const formatted = conversations.formatConversationSearchResults([
+      {
+        score: 0.9,
+        adjustedScore: 0.9,
+        exchange: {
+          id: "conv-u-1",
+          userPrompt: prompt,
+          assistantSummary: "ok",
+          project: "proj",
+          projectPath: "/tmp/proj",
+          timestamp: "2026-06-15T10:00:00.000Z",
+          sessionId: "u",
+          sessionPath: "/tmp/proj/u.jsonl",
+          messageUuid: "u-1",
+        },
+      },
+    ]);
+    // Must not leave a lone high surrogate (\uD83D) before "...".
+    expect(formatted).toContain(`"${"a".repeat(199)}..."`);
+    expect(formatted).not.toContain("\uD83D");
+  });
+
+  test("expandConversation handles non-positive contextMessages and empty uuid fields", async () => {
+    const filePath = join(projectDir, "edge-expand.jsonl");
+    let text = "";
+    for (let i = 0; i < 4; i++) {
+      text +=
+        JSON.stringify({
+          type: "user",
+          sessionId: "edge-expand",
+          uuid: "",
+          timestamp: `2026-06-15T10:0${i}:00.000Z`,
+          message: { content: `prompt ${i}` },
+        }) +
+        "\n" +
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: `reply ${i}` }] },
+        }) +
+        "\n";
+    }
+    writeFileSync(filePath, text);
+
+    // contextMessages <= 0 returns empty (not all messages via slice(-0)).
+    expect((await conversations.expandConversation(filePath, "", 0)).messages).toEqual([]);
+    expect((await conversations.expandConversation(filePath, "", -3)).messages).toEqual([]);
+
+    // Empty messageUuid falls back to the tail rather than matching a line with uuid: "".
+    const tail = await conversations.expandConversation(filePath, "", 2);
+    expect(tail.messages.map((m) => m.content)).toEqual(["prompt 3", "reply 3"]);
   });
 });
 
@@ -673,4 +808,141 @@ describe("conversation index (property)", () => {
     );
     if (process.env.PROP_STATS) console.log(stats);
   }, 600_000);
+
+  test("formatConversationSearchResults never emits lone surrogates on arbitrary unicode prompts", async () => {
+    const conversations = await import("../src/conversations.ts");
+    const hasLoneSurrogate = (s: string): boolean => {
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdbff) {
+          const next = s.charCodeAt(i + 1);
+          if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+          i++;
+        } else if (c >= 0xdc00 && c <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const emojiPromptArb = fc.oneof(
+      fc.string({ unit: "grapheme", minLength: 0, maxLength: 260 }),
+      fc
+        .tuple(
+          fc.integer({ min: 195, max: 205 }),
+          fc.constantFrom("🔥", "🚀", "🧪", "👨‍👩‍👧‍👦"),
+          fc.string({ minLength: 0, maxLength: 20 }),
+        )
+        .map(([pad, emoji, tail]) => "a".repeat(pad) + emoji + tail),
+    );
+
+    fc.assert(
+      fc.property(
+        emojiPromptArb,
+        fc.string({ minLength: 0, maxLength: 40 }),
+        fc.option(fc.string({ minLength: 1, maxLength: 20 }), { nil: undefined }),
+        (prompt, messageUuid, branch) => {
+          const formatted = conversations.formatConversationSearchResults([
+            {
+              score: 0.9,
+              adjustedScore: 0.9,
+              exchange: {
+                id: "conv-s-1",
+                userPrompt: prompt,
+                assistantSummary: "ok",
+                project: "my-proj",
+                projectPath: "/tmp/my-proj",
+                branch,
+                timestamp: "2026-06-15T10:00:00.000Z",
+                sessionId: "sess-1",
+                sessionPath: "/tmp/my-proj/sess-1.jsonl",
+                messageUuid,
+              },
+            },
+          ]);
+          expect(hasLoneSurrogate(formatted)).toBe(false);
+          expect(formatted).toContain("Path: /tmp/my-proj/sess-1.jsonl");
+          if (messageUuid) expect(formatted).toContain(`Message: ${messageUuid}`);
+          else expect(formatted).not.toContain("Message:");
+        },
+      ),
+      { numRuns: Number(process.env.PROP_RUNS ?? 200) },
+    );
+  });
+
+  test("expandConversation respects window bounds across message counts, targets, and uuid shapes", async () => {
+    const conversations = await import("../src/conversations.ts");
+    const run = createTestContext("macrodata-prop-expand-");
+    try {
+      const dir = join(run.root, "claude", "projects", "-tmp-proj");
+      mkdirSync(dir, { recursive: true });
+      process.env.CLAUDE_CONFIG_DIR = join(run.root, "claude");
+
+      await fc.assert(
+        fc.asyncProperty(
+          fc.integer({ min: 1, max: 12 }),
+          fc.integer({ min: -1, max: 15 }),
+          fc.integer({ min: -2, max: 15 }),
+          fc.constantFrom<"normal" | "empty" | "missing">("normal", "empty", "missing"),
+          async (exchanges, targetEx, contextMessages, uuidMode) => {
+            const filePath = join(dir, `win-${exchanges}-${uuidMode}.jsonl`);
+            let text = "";
+            for (let i = 0; i < exchanges; i++) {
+              const user: Record<string, unknown> = {
+                type: "user",
+                sessionId: "win",
+                timestamp: `2026-06-15T10:${String(i).padStart(2, "0")}:00.000Z`,
+                message: { content: `prompt win #${i}` },
+              };
+              if (uuidMode === "normal") user.uuid = `win-u${i}`;
+              else if (uuidMode === "empty") user.uuid = "";
+              text += JSON.stringify(user) + "\n" + replyLine(i);
+            }
+            writeFileSync(filePath, text);
+
+            const totalMessages = exchanges * 2;
+            const targetUuid =
+              targetEx >= 0 && targetEx < exchanges
+                ? `win-u${targetEx}`
+                : targetEx === -1
+                  ? ""
+                  : "nonexistent";
+
+            const result = await conversations.expandConversation(
+              filePath,
+              targetUuid,
+              contextMessages,
+            );
+
+            const bound = Math.max(0, contextMessages);
+            expect(result.messages.length).toBeLessThanOrEqual(bound);
+
+            if (
+              uuidMode === "normal" &&
+              targetEx >= 0 &&
+              targetEx < exchanges &&
+              contextMessages >= 1
+            ) {
+              expect(result.messages.some((m) => m.content === `prompt win #${targetEx}`)).toBe(
+                true,
+              );
+            }
+
+            if (
+              (targetUuid === "" || targetUuid === "nonexistent" || uuidMode !== "normal") &&
+              contextMessages >= 1
+            ) {
+              expect(result.messages.length).toBe(Math.min(totalMessages, contextMessages));
+              expect(result.messages[result.messages.length - 1].content).toBe(
+                `reply ${exchanges - 1} — ünïcødé`,
+              );
+            }
+          },
+        ),
+        { numRuns: Number(process.env.PROP_RUNS ?? 200) },
+      );
+    } finally {
+      run.cleanup();
+    }
+  });
 });

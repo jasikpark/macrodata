@@ -24,7 +24,7 @@ import {
   lstatSync,
 } from "fs";
 import { createHash } from "crypto";
-import { join, basename, dirname } from "path";
+import { join, basename, dirname, isAbsolute } from "path";
 import { homedir } from "os";
 import { getLogger } from "@logtape/logtape";
 import { embed, embedBatch } from "./embeddings.js";
@@ -469,18 +469,35 @@ function* scanConversationFiles(): Generator<ScannedFile> {
     const projectPath = decodeProjectPath(projectDir);
     const projectFullPath = join(root, projectDir);
 
-    if (!statSync(projectFullPath).isDirectory()) continue;
+    let dirStat;
+    try {
+      dirStat = statSync(projectFullPath);
+    } catch {
+      continue;
+    }
+    if (!dirStat.isDirectory()) continue;
 
-    const files = readdirSync(projectFullPath);
+    let files: string[];
+    try {
+      files = readdirSync(projectFullPath);
+    } catch {
+      continue;
+    }
 
     for (const file of files) {
       // Skip agent files, only process main conversation files
       if (!file.endsWith(".jsonl") || file.startsWith("agent-")) continue;
 
       const filePath = join(projectFullPath, file);
-      const { mtimeMs: mtime, size } = statSync(filePath);
+      let fileStat;
+      try {
+        fileStat = statSync(filePath);
+      } catch {
+        continue;
+      }
+      if (!fileStat.isFile()) continue;
 
-      yield { filePath, projectPath, mtime, size };
+      yield { filePath, projectPath, mtime: fileStat.mtimeMs, size: fileStat.size };
     }
   }
 }
@@ -773,6 +790,97 @@ export async function searchConversations(
     .slice(0, limit);
 }
 
+function isSafeSessionId(id: string): boolean {
+  if (!id || id.length > 128 || id === "." || id === "..") return false;
+  for (let i = 0; i < id.length; i++) {
+    const c = id.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f || c === 0x2f /* / */ || c === 0x5c /* \ */) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function truncateSafe(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let cut = text.slice(0, maxChars);
+  // Don't split a UTF-16 surrogate pair across the truncation boundary.
+  const last = cut.charCodeAt(cut.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) {
+    cut = cut.slice(0, -1);
+  }
+  return `${cut}...`;
+}
+
+/**
+ * Format conversation search results for MCP tool output.
+ * Includes the transcript path and message UUID so the caller can pass them
+ * straight into expand_conversation.
+ */
+export function formatConversationSearchResults(results: ConversationSearchResult[]): string {
+  return results
+    .map((r, i) => {
+      const date = new Date(r.exchange.timestamp).toLocaleDateString();
+      const branch = r.exchange.branch ? ` (${r.exchange.branch})` : "";
+      const prompt = truncateSafe(r.exchange.userPrompt, 200);
+      const lines = [
+        `[${i + 1}] ${r.exchange.project}${branch} - ${date}`,
+        `    "${prompt}"`,
+        `    Session: ${r.exchange.sessionId}`,
+        `    Path: ${r.exchange.sessionPath}`,
+      ];
+      if (r.exchange.messageUuid) {
+        lines.push(`    Message: ${r.exchange.messageUuid}`);
+      }
+      return lines.join("\n");
+    })
+    .join("\n\n");
+}
+
+/**
+ * Resolve a session file path or bare session ID to an on-disk transcript path.
+ *
+ * Accepts an absolute path as-is. For a bare session ID, checks the
+ * conversation index first (which also knows transcripts indexed from outside
+ * CLAUDE_CONFIG_DIR) and falls back to scanning projectsDir(). Rejects relative
+ * path-like inputs so traversal strings are never treated as session IDs.
+ */
+export async function resolveSessionPath(sessionIdOrPath: string): Promise<string | null> {
+  if (!sessionIdOrPath) return null;
+  if (isAbsolute(sessionIdOrPath)) return sessionIdOrPath;
+  if (!isSafeSessionId(sessionIdOrPath)) return null;
+
+  const indexJson = join(getIndexDir(), "conversations", "index.json");
+  if (existsSync(indexJson)) {
+    try {
+      const idx = await getConversationIndex();
+      const items = await idx.listItems();
+      for (const item of items) {
+        const meta = item.metadata as Record<string, unknown>;
+        if (
+          meta.sessionId === sessionIdOrPath &&
+          typeof meta.sessionPath === "string" &&
+          existsSync(meta.sessionPath)
+        ) {
+          return meta.sessionPath;
+        }
+      }
+    } catch (err) {
+      logger.warn("conversation index unreadable during session lookup; scanning disk", {
+        error: String(err),
+      });
+    }
+  }
+
+  for (const { filePath } of scanConversationFiles()) {
+    if (basename(filePath, ".jsonl") === sessionIdOrPath) {
+      return filePath;
+    }
+  }
+
+  return null;
+}
+
 /**
  * Load full conversation context around a specific message
  */
@@ -847,8 +955,13 @@ export async function expandConversation(
     logger.warn("skipped malformed lines", { sessionPath, malformedLines });
   }
 
-  // Find the target message index
-  const targetIdx = messages.findIndex(m => m.uuid === messageUuid);
+  if (contextMessages <= 0) {
+    return { messages: [], project, branch };
+  }
+
+  // Find the target message index (an empty messageUuid means "no target", not a
+  // match against a line whose uuid field was literally "").
+  const targetIdx = messageUuid ? messages.findIndex((m) => m.uuid === messageUuid) : -1;
 
   if (targetIdx === -1) {
     // Return last N messages if target not found

@@ -17,6 +17,8 @@ import {
   type TestContext,
 } from "./helpers";
 import { join } from "path";
+import { LocalIndex } from "vectra";
+import { getIndexDir } from "../src/config";
 
 const indexer = await import("../src/indexer");
 
@@ -32,37 +34,99 @@ describe("indexer", () => {
     ctx.cleanup();
   });
 
-  describe("indexJournalEntry", () => {
+  describe("indexJournalFile", () => {
     test(
       "indexes a single journal entry",
       async () => {
-        const entry = {
-          timestamp: new Date().toISOString(),
-          topic: "test-topic",
-          content: "This is a test journal entry about integration testing",
-        };
+        const date = new Date("2026-06-15T12:00:00.000Z");
+        addJournalEntry(
+          ctx,
+          "test-topic",
+          "This is a test journal entry about integration testing",
+          date,
+        );
+        const journalPath = join(ctx.journalDir, "2026-06-15.jsonl");
 
-        await indexer.indexJournalEntry(entry);
+        await indexer.indexJournalFile(journalPath);
 
         const stats = await indexer.getIndexStats();
         expect(stats.itemCount).toBe(1);
       },
-      { timeout: 30000 }
+      { timeout: 30000 },
     );
 
-    test("indexed entries are searchable", async () => {
-      const entry = {
-        timestamp: new Date().toISOString(),
-        topic: "cooking",
-        content: "Made a delicious pasta carbonara with fresh eggs",
-      };
+    test("indexed entries are searchable with canonical file source", async () => {
+      const date = new Date("2026-06-15T12:00:00.000Z");
+      addJournalEntry(
+        ctx,
+        "cooking",
+        "Made a delicious pasta carbonara with fresh eggs",
+        date,
+      );
+      const journalPath = join(ctx.journalDir, "2026-06-15.jsonl");
 
-      await indexer.indexJournalEntry(entry);
+      await indexer.indexJournalFile(journalPath);
 
-      // Search for related content
       const results = await indexer.searchMemory("italian food pasta", { limit: 5 });
       expect(results.length).toBeGreaterThan(0);
       expect(results[0].content).toContain("carbonara");
+      expect(results[0].source).toBe("2026-06-15.jsonl");
+    });
+
+    test("does not duplicate entries when rebuildIndex runs afterwards", async () => {
+      const date = new Date("2026-06-15T12:00:00.000Z");
+      const journalPath = join(ctx.journalDir, "2026-06-15.jsonl");
+
+      addJournalEntry(ctx, "first", "Initial observation about distributed consensus", date);
+      await indexer.indexJournalFile(journalPath);
+      expect((await indexer.getIndexStats()).itemCount).toBe(1);
+
+      addJournalEntry(
+        ctx,
+        "second",
+        "Follow-up note about Raft leader election timeouts",
+        new Date("2026-06-15T13:00:00.000Z"),
+      );
+      await indexer.indexJournalFile(journalPath);
+      expect((await indexer.getIndexStats()).itemCount).toBe(2);
+
+      // rebuildIndex is upsert-only; mismatched ids would turn 2 entries into 4.
+      await indexer.rebuildIndex();
+      expect((await indexer.getIndexStats()).itemCount).toBe(2);
+    });
+
+    test("reloads when another process updates the index instead of clobbering its write", async () => {
+      const date = new Date("2026-06-15T12:00:00.000Z");
+      const journalPath = join(ctx.journalDir, "2026-06-15.jsonl");
+
+      addJournalEntry(ctx, "first", "First entry before external write", date);
+      await indexer.indexJournalFile(journalPath);
+
+      // Simulate a separate process (e.g. daemon indexing an entity file)
+      // committing directly to .index/vectors/index.json.
+      const external = new LocalIndex(join(getIndexDir(), "vectors"));
+      const existing = await external.listItems();
+      await external.upsertItem({
+        id: "people-alice-preamble",
+        vector: existing[0].vector,
+        metadata: { type: "people", content: "Alice from daemon", source: "people/alice.md" },
+      });
+
+      addJournalEntry(
+        ctx,
+        "second",
+        "Second entry after external write",
+        new Date("2026-06-15T13:00:00.000Z"),
+      );
+      await indexer.indexJournalFile(journalPath);
+
+      const fresh = new LocalIndex(join(getIndexDir(), "vectors"));
+      const ids = (await fresh.listItems()).map((i) => i.id).sort();
+      expect(ids).toEqual([
+        "journal-2026-06-15.jsonl-0",
+        "journal-2026-06-15.jsonl-1",
+        "people-alice-preamble",
+      ]);
     });
   });
 
