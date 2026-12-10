@@ -17,24 +17,29 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "fs";
 import { createHash } from "crypto";
-import type { SearchResult } from "./indexer.ts";
 import { getAccessLog, getRecallDir } from "./config.ts";
+import { entityCorpusPath } from "./reindex-request.ts";
+import { projectEntityFile } from "../corpus.ts";
 
 // Resolved per call, not memoized at import: the state root is configurable at
 // runtime and a long-lived worker must not pin the value it saw at startup.
 const LOG = () => getAccessLog();
 
-// Which event kinds advance last_accessed. Step 2 uses "surfaced" (the free
-// signal — injected = touched) so the clock moves now. This is a mild positive
-// feedback loop, but the Porrima placement dampens it: recency only biases
-// candidate SELECTION, never the final rerank, so a surfaced-but-irrelevant memory
-// still can't reach the output. Step 3 adds "referenced" (the agent actually used
-// it — loop-free) and can drop "surfaced" here via the env override.
-const REFRESH_KINDS = new Set(
-  (process.env.MACRODATA_RECALL_REFRESH_KINDS ?? "surfaced").split(",").map((s) => s.trim()).filter(Boolean),
-);
+// Which event kinds advance last_accessed. Resolved per call so env overrides
+// take effect without restarting the worker.
+//   - surfaced: injected by ambient recall
+//   - read:     entity file read directly via the Read tool
+//   - edited:   new or content-changed entity chunk committed by the indexer
+function refreshKinds(): Set<string> {
+  return new Set(
+    (process.env.MACRODATA_RECALL_REFRESH_KINDS ?? "surfaced,read,edited")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+}
 
-export function memKey(r: SearchResult): string {
+export function memKey(r: { content: string }): string {
   // Content IS the identity, uniformly (Caleb 2026-06-24): entities key by the same
   // content sha as journals, so an edited section is a genuinely NEW memory (fresh
   // recency/access clock) instead of inheriting the old version's stats through a
@@ -44,14 +49,42 @@ export function memKey(r: SearchResult): string {
   return `j:${createHash("sha1").update(r.content).digest("hex").slice(0, 16)}`;
 }
 
-export function recordAccess(keys: string[], kind: string, ts: string): void {
-  if (keys.length === 0) return;
+export function recordAccessEntries(
+  entries: ReadonlyArray<{ key: string; kind: string; ts: string }>,
+): void {
+  if (entries.length === 0) return;
   try {
     // The recall dir is created on demand: a fresh state root has no .recall/
     // until something writes, and an append to a missing dir would throw.
     mkdirSync(getRecallDir(), { recursive: true });
-    appendFileSync(LOG(), keys.map((key) => JSON.stringify({ ts, key, kind })).join("\n") + "\n");
+    appendFileSync(
+      LOG(),
+      entries.map(({ ts, key, kind }) => JSON.stringify({ ts, key, kind })).join("\n") + "\n",
+    );
   } catch {}
+}
+
+export function recordAccess(keys: string[], kind: string, ts: string): void {
+  if (keys.length === 0) return;
+  recordAccessEntries(keys.map((key) => ({ key, kind, ts })));
+}
+
+/**
+ * Record an access event for every indexed chunk in an entity file (e.g. when
+ * the agent directly Reads it). Returns the number of chunks recorded, or 0
+ * when `filePath` is not an indexed entity markdown file.
+ */
+export function recordEntityTouch(
+  filePath: string,
+  kind: "read" | "edited",
+  ts = new Date().toISOString(),
+): number {
+  const entityPath = entityCorpusPath(filePath);
+  if (!entityPath) return 0;
+  const snap = projectEntityFile(entityPath);
+  if (snap.items.length === 0) return 0;
+  recordAccess(snap.items.map(memKey), kind, ts);
+  return snap.items.length;
 }
 
 export interface AccessStat {
@@ -61,31 +94,53 @@ export interface AccessStat {
 }
 
 export function loadAccessOverlay(): Map<string, AccessStat> {
-  const m = new Map<string, AccessStat>();
+  const m = new Map<string, AccessStat & { firstSeenMs: number; lastAccessedMs?: number }>();
   const log = LOG();
-  if (!existsSync(log)) return m;
+  if (!existsSync(log)) return new Map();
+  const refresh = refreshKinds();
   let malformed = 0;
   try {
     for (const line of readFileSync(log, "utf-8").split("\n")) {
       if (!line.trim()) continue;
-      let e: { ts?: string; key?: string; kind?: string };
+      let parsed: unknown;
       try {
-        e = JSON.parse(line);
+        parsed = JSON.parse(line);
       } catch {
         malformed++; // log loudly, don't silently swallow (cf. indexer fix #28)
         continue;
       }
-      if (!e.key || !e.ts) continue;
-      const s = m.get(e.key) ?? { firstSeen: e.ts, count: 0 };
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        malformed++;
+        continue;
+      }
+      const e = parsed as { ts?: unknown; key?: unknown; kind?: unknown };
+      if (typeof e.key !== "string" || !e.key || typeof e.ts !== "string" || !e.ts) continue;
+      const ms = Date.parse(e.ts);
+      if (Number.isNaN(ms)) {
+        malformed++;
+        continue;
+      }
+      const s = m.get(e.key) ?? { firstSeen: e.ts, firstSeenMs: ms, count: 0 };
       s.count++;
-      // Lexical ISO compare below: all event ts come from ONE writer (recordAccess →
-      // toISOString, canonical `…Z`+ms) so lexical == chronological. A backward clock
-      // step could mis-set firstSeen/lastAccessed → under-recall (safe direction).
-      if (e.ts < s.firstSeen) s.firstSeen = e.ts;
-      if (e.kind && REFRESH_KINDS.has(e.kind) && (!s.lastAccessed || e.ts > s.lastAccessed)) s.lastAccessed = e.ts;
+      if (ms < s.firstSeenMs) {
+        s.firstSeen = e.ts;
+        s.firstSeenMs = ms;
+      }
+      if (
+        typeof e.kind === "string" &&
+        refresh.has(e.kind) &&
+        (s.lastAccessedMs === undefined || ms > s.lastAccessedMs)
+      ) {
+        s.lastAccessed = e.ts;
+        s.lastAccessedMs = ms;
+      }
       m.set(e.key, s);
     }
   } catch {}
   if (malformed > 0) console.warn(`[Access] skipped ${malformed} malformed event line(s) in ${log}`);
-  return m;
+  const out = new Map<string, AccessStat>();
+  for (const [k, { firstSeen, lastAccessed, count }] of m) {
+    out.set(k, lastAccessed !== undefined ? { firstSeen, lastAccessed, count } : { firstSeen, count });
+  }
+  return out;
 }

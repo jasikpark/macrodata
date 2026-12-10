@@ -30,7 +30,7 @@ import { pipelineSearch } from "../src/recall/fts.ts";
 import { ambientProfile } from "../src/recall/profiles.ts";
 import type { SearchResult } from "../src/recall/indexer.ts";
 import { buildHookQuery, analyzeTranscript, scrubOperationalNoise } from "../src/recall/query.ts";
-import { memKey, recordAccess } from "../src/recall/access.ts";
+import { memKey, recordAccess, recordEntityTouch } from "../src/recall/access.ts";
 import { atomicWrite, claimInbox, recallBlock, recallRow, srcLabel } from "../src/recall/inbox.ts";
 import {
   getCalibrationLog,
@@ -70,6 +70,17 @@ async function main(): Promise<void> {
 
   const event = env.hook_event_name ?? "PostToolUse";
   const sid = (env.session_id || "").replace(/[^A-Za-z0-9_-]/g, "");
+
+  // Reading an entity file directly is a real access (independent of recall
+  // surfacing), so refresh its chunks' clocks even if this fire bails out
+  // early on a short query.
+  if (
+    event === "PostToolUse" &&
+    env.tool_name === "Read" &&
+    typeof env.tool_input?.file_path === "string"
+  ) {
+    recordEntityTouch(env.tool_input.file_path, "read");
+  }
 
   // Mode: async (default) keeps models strictly in the worker; sync is the
   // explicit debug override (inline pipeline = per-fire model load). The old
