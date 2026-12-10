@@ -23,7 +23,7 @@ import { existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, rea
 import { join, basename } from "path";
 import {
   searchMemory as doSearchMemory,
-  indexJournalEntry,
+  indexJournalFile,
   rebuildIndex,
   getIndexStats,
   type MemoryItemType,
@@ -31,6 +31,8 @@ import {
 import {
   searchConversations,
   expandConversation,
+  formatConversationSearchResults,
+  resolveSessionPath,
   rebuildConversationIndex,
   updateConversationIndex,
   getConversationIndexStats,
@@ -207,7 +209,7 @@ server.tool(
 
     // Index the entry for semantic search
     try {
-      await indexJournalEntry(entry);
+      await indexJournalFile(journalPath);
     } catch (err) {
       logger.error("log_journal: failed to index entry", { error: String(err) });
     }
@@ -536,7 +538,7 @@ server.tool(
 
     // Index for semantic search
     try {
-      await indexJournalEntry(entry);
+      await indexJournalFile(journalPath);
     } catch (err) {
       logger.error("save_conversation_summary: failed to index", { error: String(err) });
     }
@@ -618,14 +620,8 @@ server.tool(
         };
       }
 
-      // Format results: metadata + user prompt only (not full response)
-      const formatted = results.map((r, i) => {
-        const date = new Date(r.exchange.timestamp).toLocaleDateString();
-        const branch = r.exchange.branch ? ` (${r.exchange.branch})` : "";
-        return `[${i + 1}] ${r.exchange.project}${branch} - ${date}
-    "${r.exchange.userPrompt.slice(0, 200)}${r.exchange.userPrompt.length > 200 ? "..." : ""}"
-    Session: ${r.exchange.sessionId}`;
-      }).join("\n\n");
+      // Format results: metadata + user prompt + path/uuid for expand_conversation
+      const formatted = formatConversationSearchResults(results);
 
       return {
         content: [
@@ -653,22 +649,19 @@ server.tool(
   "expand_conversation",
   "Load full context from a past conversation. Use after search_conversations to see the complete exchange.",
   {
-    sessionPath: z.string().describe("Session file path from search results"),
+    sessionPath: z.string().describe("Session file path or session ID from search_conversations results"),
     messageUuid: z.string().optional().describe("Specific message UUID to center on"),
     contextMessages: z.number().default(10).describe("Number of messages to include"),
   },
   async ({ sessionPath, messageUuid, contextMessages }) => {
     try {
-      // Resolve session path if only ID given
-      let fullPath = sessionPath;
-      if (!sessionPath.startsWith("/")) {
-        // Assume it's a session ID, need to find the file
-        // For now, require full path
+      const fullPath = await resolveSessionPath(sessionPath);
+      if (!fullPath) {
         return {
           content: [
             {
               type: "text" as const,
-              text: "Please provide the full session path from search results.",
+              text: `Session not found: ${sessionPath}. Provide a Path or Session ID from search_conversations.`,
             },
           ],
         };
