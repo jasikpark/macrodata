@@ -27,6 +27,8 @@ export interface RetrievalProfile {
   mmrLambda: number;
   /** Recency half-life for pool selection. Infinity turns recency off. */
   halfLifeDays: number;
+  /** Lower bound on the recency decay multiplier in [0, 1]. Keeps older evergreen items from starving out of the rerank pool. */
+  recencyFloor: number;
   /** Minimum final rerank score. 0 returns everything that was reranked. */
   floor: number;
   /** Maximum hits returned. */
@@ -41,6 +43,7 @@ export function ambientProfile(): RetrievalProfile {
     rerankPool: envNum("MACRODATA_RECALL_RERANK_POOL", 20, 1),
     mmrLambda: envNum("MACRODATA_RECALL_MMR_LAMBDA", 0.55, 0),
     halfLifeDays: envNum("MACRODATA_RECALL_HALFLIFE_DAYS", 30, 0.1),
+    recencyFloor: envNum("MACRODATA_RECALL_RECENCY_FLOOR", 0.2, 0, 1),
     floor: envNum("MACRODATA_RECALL_FLOOR", 0.5, 0),
     limit: envNum("MACRODATA_RECALL_LIMIT", 3, 1),
   };
@@ -59,6 +62,7 @@ export function searchProfile(): RetrievalProfile {
     rerankPool: 20,
     mmrLambda: 0.7,
     halfLifeDays: 30,
+    recencyFloor: 0.2,
     floor: 0,
     limit: 5,
   };

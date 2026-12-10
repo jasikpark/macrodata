@@ -10,9 +10,10 @@
 import type { LocalIndex } from "vectra";
 import { AtomicLocalIndex, IndexModelMismatchError, UnusableIndexError } from "./atomic-index.ts";
 import { join, relative, resolve, sep } from "path";
-import { existsSync, lstatSync, mkdirSync } from "fs";
+import { existsSync, lstatSync, mkdirSync, statSync } from "fs";
 import { EMBED_MODEL, embedDocuments, embedQuery } from "./embeddings.ts";
 import { getIndexDir, getJournalDir, getEntitiesDir } from "./config.ts";
+import { memKey, recordAccessEntries } from "./access.ts";
 import {
   scanCorpus,
   canonicalUnder,
@@ -190,9 +191,19 @@ async function applyReconcile(
     complete: boolean;
     failures: string[];
     onProgress?: (msg: string) => void;
+    /**
+     * Record `"edited"` access events for newly embedded entity chunks so a
+     * new or edited section starts with a fresh recency clock instead of
+     * falling back to the entity file's original birthtime. `"if-warm"` skips
+     * cold first-time builds (empty index) so untouched old files aren't all
+     * stamped as edited today.
+     */
+    recordNewEntities?: boolean | "if-warm";
   },
 ): Promise<ReconcileResult> {
   const stored = await idx.listItems();
+  const shouldRecordNewEntities =
+    opts.recordNewEntities === true || (opts.recordNewEntities === "if-warm" && stored.length > 0);
   const existing = new Map(stored.map((it) => [it.id, it]));
   // Ids are positional (journal line index, section index), so a line inserted
   // above or a file renamed moves identical content to a new id; reuse its
@@ -237,6 +248,29 @@ async function applyReconcile(
       await idx.upsertItem({ id: item.id, vector, metadata: metadataOf(item) });
     }
     let sinceCommit = 0;
+    const entitiesDir = getEntitiesDir();
+    const pendingEntityEdits: { key: string; kind: "edited"; ts: string }[] = [];
+    const editTsFor = (source: string): string | null => {
+      const now = Date.now();
+      try {
+        const st = statSync(join(entitiesDir, source));
+        // An untouched historical file (mtime not newer than birthtime and older
+        // than a minute) being indexed for the first time — e.g. when
+        // reconcileSource ran before the first reconcileCorpus or a cold build
+        // resumed — should keep its birthtime seed instead of being stamped edited.
+        if (now - st.mtimeMs > 60_000 && st.mtimeMs <= st.birthtimeMs + 1000) {
+          return null;
+        }
+        return new Date(Math.min(now, st.mtimeMs)).toISOString();
+      } catch {
+        return new Date(now).toISOString();
+      }
+    };
+    const flushEntityEdits = () => {
+      if (pendingEntityEdits.length === 0) return;
+      recordAccessEntries(pendingEntityEdits);
+      pendingEntityEdits.length = 0;
+    };
     for (let i = 0; i < toEmbed.length; i += EMBED_BATCH) {
       const batch = toEmbed.slice(i, i + EMBED_BATCH);
       const vectors = await embedDocuments(
@@ -249,12 +283,17 @@ async function applyReconcile(
           vector: vectors[j],
           metadata: metadataOf(batch[j]),
         });
+        if (shouldRecordNewEntities && batch[j].type !== "journal") {
+          const ts = editTsFor(batch[j].source);
+          if (ts) pendingEntityEdits.push({ key: memKey(batch[j]), kind: "edited", ts });
+        }
       }
       sinceCommit += batch.length;
       const done = Math.min(i + EMBED_BATCH, toEmbed.length);
       if (sinceCommit >= COMMIT_ITEMS && done < toEmbed.length) {
         open = false;
         await idx.endUpdate();
+        flushEntityEdits();
         await idx.beginUpdate();
         open = true;
         sinceCommit = 0;
@@ -267,6 +306,7 @@ async function applyReconcile(
     }
     open = false;
     await idx.endUpdate();
+    flushEntityEdits();
     rememberPruned(deletions.flatMap((id) => existing.get(id) ?? []));
   } catch (err) {
     // A failed commit may have left the on-disk index ahead of or behind this
@@ -391,6 +431,7 @@ export function reconcileCorpus(opts: ReconcileOptions = {}): Promise<ReconcileR
       complete: projection.complete,
       failures,
       onProgress: opts.onProgress,
+      recordNewEntities: opts.force || setAside ? false : "if-warm",
     });
     return setAside ? { ...result, setAside } : result;
   });
@@ -466,6 +507,7 @@ export function reconcileSource(path: string): Promise<ReconcileResult> {
       return applyReconcile(idx, snap.items, [], {
         complete: false,
         failures: [`${kind} ${snap.source}: ${snap.error}`],
+        recordNewEntities: true,
       });
     }
     const live = new Set(snap.items.map((it) => it.id));
@@ -477,7 +519,11 @@ export function reconcileSource(path: string): Promise<ReconcileResult> {
           !isHeld(it.id, source, snap.heldFrom),
       )
       .map((it) => it.id);
-    return applyReconcile(idx, snap.items, stale, { complete: true, failures: [] });
+    return applyReconcile(idx, snap.items, stale, {
+      complete: true,
+      failures: [],
+      recordNewEntities: true,
+    });
   });
 }
 

@@ -258,7 +258,7 @@ export async function pipelineSearch(
   profile: RetrievalProfile,
   opts: { task?: string; rerankQuery?: string; exclude?: Set<string> } = {},
 ): Promise<SearchResult[]> {
-  const { legK, rerankPool: pool, mmrLambda: lambda, halfLifeDays, floor, limit } = profile;
+  const { legK, rerankPool: pool, mmrLambda: lambda, halfLifeDays, recencyFloor, floor, limit } = profile;
   const { task, rerankQuery, exclude } = opts;
   // Freshness check BEFORE the vector leg — searchMemory uses the cached
   // LocalIndex, so the reset must happen ahead of it, not just in ftsSearch.
@@ -337,20 +337,9 @@ export async function pipelineSearch(
   // created_at. A perennially-relevant memory stays warm; a never-touched one
   // decays from its seed.
   const overlay = loadAccessOverlay();
-  const lastAccessed = (c: SearchResult): string | undefined => {
-    const s = seed(c);
-    const a = overlay.get(memKey(c))?.lastAccessed;
-    if (!s) return a;
-    if (!a) return s;
-    return a > s ? a : s;
-  };
-  const recency = (ts?: string): number => {
-    if (!ts) return 1; // unresolved seed (stat failed) — neutral, don't over-penalize
-    const t = Date.parse(ts);
-    if (Number.isNaN(t)) return 1;
-    const ageDays = Math.max(0, (now - t) / 86_400_000);
-    return Math.pow(0.5, ageDays / halfLifeDays);
-  };
+  const lastAccessed = (c: SearchResult): string | undefined =>
+    effectiveLastAccessed(seed(c), overlay.get(memKey(c))?.lastAccessed);
+  const recency = (ts?: string): number => recencyMultiplier(ts, now, halfLifeDays, recencyFloor);
 
   // Pool cap: rerank is the expensive precision stage, so recency-adjusted RRF
   // chooses which top-N candidates to spend it on. A pool >= the slate size makes
@@ -385,6 +374,48 @@ export async function pipelineSearch(
     candidates.map((c, i) => ({ ...c.item, score: scores[i], rrf: c.rrf, recency: c.rec, wRank: c.wRank, mmrPick: c.mmr?.pick, mmrSim: c.mmr?.maxSim, timestamp: lastAccessed(c.item) })),
     { floor, limit },
   );
+}
+
+/**
+ * Chronologically later of a memory's seed timestamp (journal created_at or
+ * entity birthtime) and its access-overlay lastAccessed timestamp. Compares
+ * parsed epoch ms so timezone offsets, missing fractional seconds, and
+ * unparseable strings never misorder.
+ */
+export function effectiveLastAccessed(
+  seedTs: string | undefined,
+  overlayTs: string | undefined,
+): string | undefined {
+  const sMs = seedTs ? Date.parse(seedTs) : Number.NaN;
+  const oMs = overlayTs ? Date.parse(overlayTs) : Number.NaN;
+  const sOk = !Number.isNaN(sMs);
+  const oOk = !Number.isNaN(oMs);
+  if (sOk && oOk) return oMs > sMs ? overlayTs : seedTs;
+  if (oOk) return overlayTs;
+  if (sOk) return seedTs;
+  return undefined;
+}
+
+/**
+ * Exponential recency multiplier in [recencyFloor, 1].
+ *
+ * Flooring above 0 preserves a freshness nudge for recent memories while
+ * keeping older evergreen entities from decaying toward 0 and starving out of
+ * the rerank candidate pool before the cross-encoder ever sees them.
+ */
+export function recencyMultiplier(
+  ts: string | undefined,
+  now: number,
+  halfLifeDays: number,
+  recencyFloor = 0.2,
+): number {
+  const f = Number.isFinite(recencyFloor) ? Math.min(1, Math.max(0, recencyFloor)) : 0;
+  if (!ts) return 1; // unresolved seed (stat failed) — neutral, don't over-penalize
+  const t = Date.parse(ts);
+  if (Number.isNaN(t)) return 1;
+  if (!Number.isFinite(halfLifeDays) || halfLifeDays <= 0) return 1;
+  const ageDays = Math.max(0, (now - t) / 86_400_000);
+  return f + (1 - f) * Math.pow(0.5, ageDays / halfLifeDays);
 }
 
 /** Final stage: drop hits under the profile's floor, rank by rerank score, cap at its limit. */

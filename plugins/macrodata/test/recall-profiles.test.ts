@@ -11,6 +11,7 @@ const ENV_KEYS = [
   "MACRODATA_RECALL_RERANK_POOL",
   "MACRODATA_RECALL_MMR_LAMBDA",
   "MACRODATA_RECALL_HALFLIFE_DAYS",
+  "MACRODATA_RECALL_RECENCY_FLOOR",
   "MACRODATA_RECALL_FLOOR",
   "MACRODATA_RECALL_LIMIT",
 ];
@@ -29,7 +30,7 @@ describe("ambientProfile", () => {
   test("defaults match the hook's pre-profile constants", () => {
     clearEnv();
     expect(ambientProfile()).toEqual({
-      name: "ambient", legK: 40, rerankPool: 20, mmrLambda: 0.55, halfLifeDays: 30, floor: 0.5, limit: 3,
+      name: "ambient", legK: 40, rerankPool: 20, mmrLambda: 0.55, halfLifeDays: 30, recencyFloor: 0.2, floor: 0.5, limit: 3,
     });
   });
 

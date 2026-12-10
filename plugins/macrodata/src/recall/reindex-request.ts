@@ -40,6 +40,27 @@ function realOrSelf(p: string): string {
   }
 }
 
+function pathUnder(filePath: string, root: string, ext: string): string | null {
+  const real = realOrSelf(resolve(filePath));
+  const rel = relative(realOrSelf(root), real);
+  if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+    // Files the indexer never indexes would only buy a corpus fallback.
+    if (!rel.endsWith(ext) || rel.split(sep).some((s) => s.startsWith("."))) return null;
+    return join(root, rel);
+  }
+  return null;
+}
+
+/**
+ * The path as the indexer spells it under entities/, or null when it is not an
+ * indexed entity markdown file. Compared through realpath so an edit or read
+ * through a symlinked alias of the store still counts.
+ */
+export function entityCorpusPath(filePath: string): string | null {
+  if (!isAbsolute(filePath)) return null;
+  return pathUnder(filePath, getEntitiesDir(), ".md");
+}
+
 /**
  * The path as the indexer spells it (under the configured root), or null when
  * it is outside both corpus roots or not a file the indexer indexes. Compared
@@ -47,19 +68,9 @@ function realOrSelf(p: string): string {
  * counts.
  */
 function corpusPath(filePath: string): string | null {
-  const real = realOrSelf(resolve(filePath));
-  for (const [root, ext] of [
-    [getJournalDir(), ".jsonl"],
-    [getEntitiesDir(), ".md"],
-  ] as const) {
-    const rel = relative(realOrSelf(root), real);
-    if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
-      // Files the indexer never indexes would only buy a corpus fallback.
-      if (!rel.endsWith(ext) || rel.split(sep).some((s) => s.startsWith("."))) return null;
-      return join(root, rel);
-    }
-  }
-  return null;
+  return (
+    pathUnder(filePath, getJournalDir(), ".jsonl") ?? pathUnder(filePath, getEntitiesDir(), ".md")
+  );
 }
 
 /** What reindex, if any, a hook event calls for. */
