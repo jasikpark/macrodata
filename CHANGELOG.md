@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.16.1
+
+### Patch Changes
+
+- [#116](https://github.com/jasikpark/macrodata/pull/116) [`200eb59`](https://github.com/jasikpark/macrodata/commit/200eb59884d46d51317acb75bd0a575d2bb28a8c) Thanks [@jasikpark](https://github.com/jasikpark)! - Use injective `entity:<source>:preamble` / `entity:<source>:<i>` IDs in `projectEntityFile` so entity items cannot collide across hyphenated category/file names (`people-archive/alice.md` vs `people/archive-alice.md`) or against `journal-` IDs (`entities/journal/…`).
+
+- [#117](https://github.com/jasikpark/macrodata/pull/117) [`9230821`](https://github.com/jasikpark/macrodata/commit/9230821315cfcdde4008dfe6049afde298877454) Thanks [@jasikpark](https://github.com/jasikpark)! - Fix incremental journal indexing to use the same canonical item IDs and file sources as `rebuildIndex` (and reload via `AtomicLocalIndex` when another process updates the index) so `log_journal` and `save_conversation_summary` entries are not duplicated on rebuild or clobbered across processes. Include transcript `Path` and `Message` UUID in `search_conversations` output, allow `expand_conversation` to resolve bare session IDs with fallback on corrupt index/broken symlinks, and fix `expand_conversation` window edge cases.
+
+- [#119](https://github.com/jasikpark/macrodata/pull/119) [`65e4a4f`](https://github.com/jasikpark/macrodata/commit/65e4a4f720c7e1569b099305ccdce1e599056d1b) Thanks [@jasikpark](https://github.com/jasikpark)! - Fix ambient-recall entity recency starvation and edit inversion:
+
+  - Newly embedded or edited entity sections now record an `"edited"` access event on incremental reconcile, giving edited sections a fresh recency clock instead of falling back to the entity file's original `birthtime` (while cold first-time builds and `--full` rebuilds leave untouched old files at their `birthtime`).
+  - Direct `Read` tool calls on entity files record `"read"` access events in `access-events.jsonl`, refreshing entity recency independently of recall surfacing (`MACRODATA_RECALL_REFRESH_KINDS` now defaults to `surfaced,read,edited`).
+  - Floored exponential recency decay at `recencyFloor: 0.2` (`MACRODATA_RECALL_RECENCY_FLOOR`) so older evergreen entities stay eligible for the cross-encoder rerank pool instead of decaying toward 0.
+
+- [#114](https://github.com/jasikpark/macrodata/pull/114) [`b1044f5`](https://github.com/jasikpark/macrodata/commit/b1044f5a3f4bd4f24691d8649181f366cdd3e4a5) Thanks [@jasikpark](https://github.com/jasikpark)! - Fix `mmrSelect` and `finalizeHits` edge cases: degrade empty `[]` and zero-norm vectors to Jaccard similarity (clamping cosine to `[-1, 1]`), preserve `w`-descending order on small slates (`slate.length <= k`) without letting `NaN` weights outrank finite ones, and return `[]` for non-positive or `NaN` `k` / `limit`.
+
 ## 0.16.0
 
 ### Minor Changes
